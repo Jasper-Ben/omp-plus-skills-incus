@@ -174,8 +174,8 @@ def step_first_up(fx):
           inst["config"].get("user.omp-vm.provisioned") == "true")
     check("debian 13 guest", "13" in
           fx.guest("grep -o PRETTY_NAME=.* /etc/os-release").stdout)
-    check("vagrant uid/gid 1000",
-          fx.guest("id -u vagrant && id -g vagrant").stdout.split() ==
+    check("dev uid/gid 1000",
+          fx.guest("id -u dev && id -g dev").stdout.split() ==
           ["1000", "1000"])
     want = f"uid {os.getuid()} 1000\ngid {os.getgid()} 1000"
     cfg = json.loads(subprocess.run(
@@ -184,7 +184,7 @@ def step_first_up(fx):
         capture_output=True, text=True).stdout)
     check("exact two-line raw.idmap", cfg["config"].get("raw.idmap") == want,
           f"(got {cfg['config'].get('raw.idmap')!r})")
-    for target in (f"/home/vagrant/{fx.project.name}", "/home/vagrant/.omp"):
+    for target in (f"/home/dev/{fx.project.name}", "/home/dev/.omp"):
         out = fx.guest(shlex.join(["findmnt", "-nP", "-o", "FSTYPE",
                                    "-T", target])).stdout
         check(f"virtiofs mount {target}", "virtiofs" in out, f"(got {out!r})")
@@ -205,7 +205,7 @@ def ssh_run(fx, *cmd, expect=None):
 
 def step_mapping(fx):
     """3: mapped-file round trips and the unmapped-root boundary."""
-    guest_proj = f"/home/vagrant/{fx.project.name}"
+    guest_proj = f"/home/dev/{fx.project.name}"
     fx.guest(f"echo guest1 > {shlex.quote(guest_proj + '/mapped.txt')} && "
              f"mv {shlex.quote(guest_proj + '/mapped.txt')} "
              f"{shlex.quote(guest_proj + '/renamed.txt')}")
@@ -223,11 +223,11 @@ def step_mapping(fx):
     fx.guest(f"rm {shlex.quote(guest_proj + '/host-edit.txt')}")
     check("guest deletion removes host file", not (fx.project /
                                                    "host-edit.txt").exists())
-    fx.guest("echo omp-share > /home/vagrant/.omp/guest-marker")
+    fx.guest("echo omp-share > /home/dev/.omp/guest-marker")
     check("independent .omp share write",
           (fx.share_home / ".omp" / "guest-marker").read_text() ==
           "omp-share\n")
-    for share in (guest_proj, "/home/vagrant/.omp"):
+    for share in (guest_proj, "/home/dev/.omp"):
         proc = incus("exec", fx.vm_name, "--", "touch",
                      share + "/root-write-attempt", check=False)
         host_attempts = list(fx.project.glob("root-write-attempt")) + \
@@ -286,7 +286,7 @@ def step_podman(fx):
     out = fx.guest("podman info --format "
                    "'{{.Host.CgroupManager}}'").stdout.strip()
     check("cgroup manager systemd", out == "systemd", f"(got {out!r})")
-    guest_proj = f"/home/vagrant/{fx.project.name}"
+    guest_proj = f"/home/dev/{fx.project.name}"
     proc = fx.guest(f"podman run --rm -v {shlex.quote(guest_proj)}:/work "
                     "docker.io/library/debian:13-slim sh -c "
                     "'printf container > /work/container-marker'",

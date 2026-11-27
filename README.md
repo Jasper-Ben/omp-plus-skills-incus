@@ -8,7 +8,7 @@ The host project directory is shared into the VM over virtiofs, allowing agents
 to work on the project in a controlled environment while keeping dependencies
 and execution isolated from the host system. Host files shared into the guest
 appear with your host UID/GID through an explicit virtiofs UID/GID mapping
-(guest `vagrant` UID/GID 1000 maps to your user).
+(guest `dev` UID/GID 1000 maps to your user).
 
 ## Requirements
 
@@ -124,7 +124,7 @@ when creating), `VM_NAME` (default `omp`), `VM_MEM` (MiB, default `8192`),
 The project directory is mounted at:
 
 ```sh
-/home/vagrant/<BASENAME_OF_PROJECTS_DIR>
+/home/dev/<BASENAME_OF_PROJECTS_DIR>
 ```
 
 For example, if the host project path is:
@@ -136,7 +136,7 @@ For example, if the host project path is:
 then the project will be available inside the VM at:
 
 ```sh
-/home/vagrant/my-project
+/home/dev/my-project
 ```
 
 ## Making packages and tools available to omp
@@ -215,7 +215,7 @@ Add `.direnv` to `.gitignore`:
 
 ### Option 2: apt-get
 
-The `vagrant` user has passwordless `sudo` configured, so you can install
+The `dev` user has passwordless `sudo` configured, so you can install
 packages directly inside the VM:
 
 ```sh
@@ -241,9 +241,9 @@ See [here](https://github.com/mattpocock/skills) on the usage of the preinstalle
 - Use the Nix flake approach for project dependencies that should be reproducible.
 - Use `apt-get` for ad-hoc tools or debugging inside the VM.
 - Use `./vm ssh -X` only when X11 forwarding is required.
-- Your host `~/.omp` is shared into the VM at `/home/vagrant/.omp`, so OMP
+- Your host `~/.omp` is shared into the VM at `/home/dev/.omp`, so OMP
   configuration and skills persist across VM recreation.
 - Because only the development identity is mapped into the shares, running
   `sudo` in the VM against a shared file can be denied (`Input/output error`).
   This is intentional: guest root is deliberately unmapped. Use `./vm ssh`
-  (the mapped `vagrant` identity) for work on shared files.
+  (the mapped `dev` identity) for work on shared files.

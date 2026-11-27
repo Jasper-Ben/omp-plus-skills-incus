@@ -26,8 +26,9 @@ from pathlib import Path
 NAME_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 MIN_INCUS = (7, 0, 2)
 BASE_IMAGE = "images:debian/13/cloud"
-GUEST_USER = "vagrant"
+GUEST_USER = "dev"
 GUEST_UID = 1000
+GUEST_HOME = "/home/dev"
 READY_TIMEOUT = 300
 READY_INTERVAL = 2
 OWNER_KEY = "user.omp-vm.owner"
@@ -407,7 +408,7 @@ class App:
         if not base or base == "." or base.startswith("."):
             raise UsageError(
                 f"project basename {base!r} is unusable for a guest mount "
-                "under /home/vagrant (empty, '.', or hidden names would "
+                f"under {GUEST_HOME} (empty, '.', or hidden names would "
                 "replace guest home configuration)"
             )
         for a, b in ((projects_canon, omp_canon),):
@@ -438,11 +439,11 @@ class App:
         )
         omp_raw = Path.home().as_posix() + "/.omp"
         omp_canon, _ = self.canonical_share(omp_raw, "$HOME/.omp")
-        self.validate_shares(projects_canon, "/home/vagrant/" + projects_base,
+        self.validate_shares(projects_canon, GUEST_HOME + "/" + projects_base,
                              omp_canon)
         return {
             "projects_source": projects_canon,
-            "projects_target": "/home/vagrant/" + projects_base,
+            "projects_target": GUEST_HOME + "/" + projects_base,
             "omp_source": omp_canon,
             "storage_pool": self.pool,
             "network": self.network,
@@ -472,7 +473,7 @@ class App:
                              "io.bus": "virtiofs", "required": "true",
                              "readonly": "false"},
                 "omp-state": {"type": "disk", "source": creation["omp_source"],
-                              "path": "/home/vagrant/.omp",
+                              "path": GUEST_HOME + "/.omp",
                               "io.bus": "virtiofs", "required": "true",
                               "readonly": "false"},
             },
@@ -523,7 +524,7 @@ class App:
         expected = {
             "projects": (creation["projects_source"],
                          creation["projects_target"]),
-            "omp-state": (creation["omp_source"], "/home/vagrant/.omp"),
+            "omp-state": (creation["omp_source"], GUEST_HOME + "/.omp"),
         }
         if set(shares) != set(expected):
             raise VmError(
@@ -581,7 +582,7 @@ class App:
         if projects:
             canon = Path(os.path.realpath(projects)).as_posix()
             if canon != creation["projects_source"] or \
-               ("/home/vagrant/" + Path(os.path.normpath(projects)).name) != \
+               (GUEST_HOME + "/" + Path(os.path.normpath(projects)).name) != \
                creation["projects_target"]:
                 raise UsageError(
                     f"PROJECTS_DIR {projects!r} does not match the existing "
@@ -651,17 +652,30 @@ class App:
                 f"instance {self.name!r} is preserved for diagnosis and the "
                 "script is not retried automatically"
             )
+        # `incus exec -T` can report success even when the pty session dies
+        # mid-script (e.g. a host OOM kill); the script's completion stamp is
+        # the authoritative proof it ran to the end.
+        stamp = self.run_incus(
+            "exec", self.name, "--", "test", "-f",
+            "/usr/local/lib/omp-vm/.provision-ok",
+            capture=True, check=False)
+        if stamp.returncode != 0:
+            raise VmError(
+                "provisioning ended without its completion stamp; the guest "
+                "script died mid-run (check host/guest memory pressure); "
+                f"instance {self.name!r} is preserved for diagnosis"
+            )
 
     def refresh_ssh_integration(self, state):
         priv, pub = self.key_paths()
         if not priv.exists() or not pub.exists():
             raise VmError(f"client key pair under {self.state_dir} is missing")
         self.run_incus("exec", self.name, "--", "/bin/bash", "-c",
-                   "mkdir -p /home/vagrant/.ssh && chown 1000:1000 "
-                   "/home/vagrant/.ssh && chmod 0700 /home/vagrant/.ssh")
+                   f"mkdir -p {GUEST_HOME}/.ssh && chown 1000:1000 "
+                   f"{GUEST_HOME}/.ssh && chmod 0700 {GUEST_HOME}/.ssh")
         self.run_incus("file", "push", "--uid", str(GUEST_UID),
                    "--gid", str(GUEST_UID), "--mode", "0600", str(pub),
-                   f"{self.name}/home/vagrant/.ssh/authorized_keys")
+                   f"{self.name}{GUEST_HOME}/.ssh/authorized_keys")
         # Known-hosts passthrough (legacy file-provisioner behavior).
         host_kh = Path.home() / ".ssh" / "known_hosts"
         tmp = None
@@ -687,7 +701,7 @@ class App:
             os.chmod(tmp, 0o600)
             self.run_incus("file", "push", "--uid", str(GUEST_UID),
                        "--gid", str(GUEST_UID), "--mode", "0600", tmp,
-                       f"{self.name}/home/vagrant/.ssh/known_hosts")
+                       f"{self.name}{GUEST_HOME}/.ssh/known_hosts")
         finally:
             if tmp and os.path.exists(tmp):
                 os.unlink(tmp)
@@ -750,7 +764,7 @@ class App:
 
     def require_mounts(self, state):
         creation = state["creation"]
-        for target in (creation["projects_target"], "/home/vagrant/.omp"):
+        for target in (creation["projects_target"], GUEST_HOME + "/.omp"):
             proc = self.ssh_run(state, shlex.join(
                 ["findmnt", "-nP", "-o", "FSTYPE", "-T", target]),
                                 capture=True, check=False)

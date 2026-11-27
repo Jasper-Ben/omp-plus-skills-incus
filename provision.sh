@@ -14,43 +14,44 @@ fail() { echo "provision: $*" >&2; exit 1; }
 if [ "$(id -u)" -ne 0 ]; then fail "must run as root"; fi
 if [ "$#" -ne 1 ]; then fail "usage: provision.sh <guest-project-path>"; fi
 PROJECT_PATH="$1"
+rm -f /usr/local/lib/omp-vm/.provision-ok
 case "$PROJECT_PATH" in
-  /home/vagrant/*) ;;
+  /home/dev/*) ;;
   *) fail "unexpected project path: $PROJECT_PATH" ;;
 esac
-OMP_PATH=/home/vagrant/.omp
+OMP_PATH=/home/dev/.omp
 cd /root
 
-if getent group vagrant >/dev/null; then
-  gid=$(getent group vagrant | cut -d: -f3)
-  [ "$gid" = "1000" ] || fail "group 'vagrant' exists with GID $gid, expected 1000"
+if getent group dev >/dev/null; then
+  gid=$(getent group dev | cut -d: -f3)
+  [ "$gid" = "1000" ] || fail "group 'dev' exists with GID $gid, expected 1000"
 else
   if getent group 1000 >/dev/null; then
     other=$(getent group 1000 | cut -d: -f1)
     fail "GID 1000 is already used by group '$other'; reconcile deliberately"
   fi
-  groupadd -g 1000 vagrant
+  groupadd -g 1000 dev
 fi
 
-if id vagrant >/dev/null 2>&1; then
-  uid=$(id -u vagrant)
-  euid=$(id -g vagrant)
-  home=$(getent passwd vagrant | cut -d: -f6)
-  shell=$(getent passwd vagrant | cut -d: -f7)
-  { [ "$uid" = "1000" ] && [ "$euid" = "1000" ] && [ "$home" = "/home/vagrant" ] \
+if id dev >/dev/null 2>&1; then
+  uid=$(id -u dev)
+  euid=$(id -g dev)
+  home=$(getent passwd dev | cut -d: -f6)
+  shell=$(getent passwd dev | cut -d: -f7)
+  { [ "$uid" = "1000" ] && [ "$euid" = "1000" ] && [ "$home" = "/home/dev" ] \
     && [ "$shell" = "/bin/bash" ]; } \
-    || fail "user 'vagrant' exists with unexpected identity (uid=$uid gid=$euid home=$home shell=$shell)"
+    || fail "user 'dev' exists with unexpected identity (uid=$uid gid=$euid home=$home shell=$shell)"
 else
-  useradd -M -u 1000 -g 1000 -d /home/vagrant -s /bin/bash vagrant
+  useradd -M -u 1000 -g 1000 -d /home/dev -s /bin/bash dev
 fi
-# The Incus agent may already have created /home/vagrant to mount shares;
+# The Incus agent may already have created /home/dev to mount shares;
 # chown the directory itself only, never recursively into the shares.
-mkdir -p /home/vagrant
-chown vagrant:vagrant /home/vagrant
+mkdir -p /home/dev
+chown dev:dev /home/dev
 for f in .bashrc .profile .bash_logout; do
-  if [ ! -e "/home/vagrant/$f" ] && [ -e "/etc/skel/$f" ]; then
-    cp -a "/etc/skel/$f" "/home/vagrant/$f"
-    chown vagrant:vagrant "/home/vagrant/$f"
+  if [ ! -e "/home/dev/$f" ] && [ -e "/etc/skel/$f" ]; then
+    cp -a "/etc/skel/$f" "/home/dev/$f"
+    chown dev:dev "/home/dev/$f"
   fi
 done
 
@@ -81,7 +82,7 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y -- \
 
 # ---------------------------------------------------------------- 3. sudoers
 install -m 0440 /dev/null /etc/sudoers.d/90-omp-vm
-echo 'vagrant ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-omp-vm
+echo 'dev ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-omp-vm
 chown root:root /etc/sudoers.d/90-omp-vm
 chmod 0440 /etc/sudoers.d/90-omp-vm
 visudo -cf /etc/sudoers.d/90-omp-vm
@@ -101,7 +102,7 @@ require_subids() {
       count=${range##*:}
       case "$start$count" in *[!0-9]*) fail "malformed line in $file: $line" ;; esac
       entries+=("$name $start $count")
-      if [ "$name" = vagrant ]; then total=$((total + count)); fi
+      if [ "$name" = dev ]; then total=$((total + count)); fi
     done < "$file"
   fi
   if [ "$total" -ge 65536 ]; then return 0; fi
@@ -119,7 +120,7 @@ require_subids() {
     done
     [ "$clash" -eq 0 ] && break
   done
-  echo "vagrant:$cur:65536" >> "$file"
+  echo "dev:$cur:65536" >> "$file"
 }
 require_subids /etc/subuid
 require_subids /etc/subgid
@@ -136,26 +137,26 @@ for share_path in "$PROJECT_PATH" "$OMP_PATH"; do
   fstype=${fstype#FSTYPE=}
   [ "${fstype#\"}" = 'virtiofs"' ] || fail "$share_path is not virtiofs-backed"
 done
-sudo -u vagrant test -r "$PROJECT_PATH" -a -w "$PROJECT_PATH" \
-  || fail "user vagrant cannot read/write $PROJECT_PATH (check the uid/gid mapping)"
-sudo -u vagrant test -r "$OMP_PATH" -a -w "$OMP_PATH" \
-  || fail "user vagrant cannot read/write $OMP_PATH (check the uid/gid mapping)"
+sudo -u dev test -r "$PROJECT_PATH" -a -w "$PROJECT_PATH" \
+  || fail "user dev cannot read/write $PROJECT_PATH (check the uid/gid mapping)"
+sudo -u dev test -r "$OMP_PATH" -a -w "$OMP_PATH" \
+  || fail "user dev cannot read/write $OMP_PATH (check the uid/gid mapping)"
 
 # ---------------------------------------------------------------- 6. services/hooks
-loginctl enable-linger vagrant
-RUNUID=$(id -u vagrant)
-runas() { sudo -u vagrant env -i HOME=/home/vagrant \
+loginctl enable-linger dev
+RUNUID=$(id -u dev)
+runas() { sudo -u dev env -i HOME=/home/dev \
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@"; }
-su - vagrant -c "XDG_RUNTIME_DIR=/run/user/$RUNUID systemctl --user daemon-reload \
+su - dev -c "XDG_RUNTIME_DIR=/run/user/$RUNUID systemctl --user daemon-reload \
   && XDG_RUNTIME_DIR=/run/user/$RUNUID systemctl --user start dbus.socket"
-su - vagrant -c "XDG_RUNTIME_DIR=/run/user/$RUNUID systemctl --user enable --now podman.socket"
+su - dev -c "XDG_RUNTIME_DIR=/run/user/$RUNUID systemctl --user enable --now podman.socket"
 
 DIRENV_SHELLHOOK='eval "$(direnv hook bash)"'
 DOCKER_HOST_LINE="export DOCKER_HOST=\"unix:///run/user/$RUNUID/podman/podman.sock\""
-BASHRC_PATH=/home/vagrant/.bashrc
+BASHRC_PATH=/home/dev/.bashrc
 grep -qxF "$DIRENV_SHELLHOOK" "$BASHRC_PATH" || echo "$DIRENV_SHELLHOOK" >> "$BASHRC_PATH"
 grep -qxF "$DOCKER_HOST_LINE" "$BASHRC_PATH" || echo "$DOCKER_HOST_LINE" >> "$BASHRC_PATH"
-chown vagrant:vagrant "$BASHRC_PATH"
+chown dev:dev "$BASHRC_PATH"
 TMUX_SHELLHOOK='# Auto-attach tmux on SSH login; exiting tmux ends the SSH session
 if [[ $- == *i* ]] && [[ -z "$TMUX" ]] && [[ -n "$SSH_TTY" ]] && command -v tmux >/dev/null 2>&1; then
   exec tmux new-session -A -s main
@@ -165,15 +166,15 @@ grep -qF 'exec tmux new-session' "$BASHRC_PATH" || printf '%s\n' "$TMUX_SHELLHOO
 # per-shell guard (inherited from the server's environment) stops it re-adding
 # the nix dirs. Unset the guard so every pane's login shell gets nix on PATH.
 TMUX_NIX_GUARD='set-environment -g -u __ETC_PROFILE_NIX_SOURCED'
-TMUX_CONF_PATH=/home/vagrant/.tmux.conf
+TMUX_CONF_PATH=/home/dev/.tmux.conf
 touch "$TMUX_CONF_PATH"
 grep -qxF "$TMUX_NIX_GUARD" "$TMUX_CONF_PATH" || echo "$TMUX_NIX_GUARD" >> "$TMUX_CONF_PATH"
-chown vagrant:vagrant "$TMUX_CONF_PATH"
+chown dev:dev "$TMUX_CONF_PATH"
 
 # ------------------------------------------------------- 7. bun / omp / skills
 
-if ! [ -x /home/vagrant/.bun/bin/bun ] \
-   || [ "$(/home/vagrant/.bun/bin/bun --version 2>/dev/null || true)" != "${BUN_VERSION#v}" ]; then
+if ! [ -x /home/dev/.bun/bin/bun ] \
+   || [ "$(/home/dev/.bun/bin/bun --version 2>/dev/null || true)" != "${BUN_VERSION#v}" ]; then
   runas bash -c 'curl -fsSL https://bun.com/install | bash -s "bun-'"$BUN_VERSION"'"'
 fi
 runas bash -c '$HOME/.bun/bin/bun install -g @oh-my-pi/pi-coding-agent@'"$OMP_VERSION"
@@ -190,9 +191,9 @@ done'
 # the global bin dir to login shells too so noninteractive `bash -lc` checks
 # and the $HOME/.bun/bin/omp shim can resolve bun.
 BUN_PROFILE_LINE='export PATH="$HOME/.bun/bin:$PATH"'
-PROFILE_PATH=/home/vagrant/.profile
+PROFILE_PATH=/home/dev/.profile
 grep -qxF "$BUN_PROFILE_LINE" "$PROFILE_PATH" || echo "$BUN_PROFILE_LINE" >> "$PROFILE_PATH"
-chown vagrant:vagrant "$PROFILE_PATH"
+chown dev:dev "$PROFILE_PATH"
 
 # ------------------------------------------- 7b. SQLite WAL on virtiofs share
 # SQLite WAL databases cannot live on the virtiofs share: WAL shared memory
@@ -204,13 +205,13 @@ chown vagrant:vagrant "$PROFILE_PATH"
 cat > /usr/local/lib/omp-vm/map-shared-dbs.sh <<'MAPDB'
 #!/bin/bash
 set -euo pipefail
-AGENT_DIR=/home/vagrant/.omp/agent
-DB_STATE=/home/vagrant/.omp-vm-state
+AGENT_DIR=/home/dev/.omp/agent
+DB_STATE=/home/dev/.omp-vm-state
 fstype=$(findmnt -nP -o FSTYPE -T "$AGENT_DIR")
 fstype=${fstype#FSTYPE=}
 [ "${fstype#\"}" = 'virtiofs"' ] || { echo "map-shared-dbs: $AGENT_DIR is not on the virtiofs share yet" >&2; exit 1; }
 mkdir -p "$AGENT_DIR" "$DB_STATE"
-chown vagrant:vagrant "$DB_STATE"
+chown dev:dev "$DB_STATE"
 chmod 0700 "$DB_STATE"
 # SQLite derives the -wal/-shm paths from the opened database path, so all
 # three files must be bind mounts; otherwise SQLite would ftruncate and mmap
@@ -220,8 +221,8 @@ map_one() {
   for file in "$db" "$db-wal" "$db-shm"; do
     src="$DB_STATE/$(basename "$file")"
     mkdir -p "$DB_STATE"
-    sudo -u vagrant touch "$src" "$file"
-    chown vagrant:vagrant "$src"
+    sudo -u dev touch "$src" "$file"
+    chown dev:dev "$src"
     chmod 0600 "$src"
     unit=$(systemd-escape -p --suffix=mount "$file")
     listing=$(systemctl list-units --type=mount --all --no-legend "$unit" 2>/dev/null || true)
@@ -243,9 +244,9 @@ chmod 0755 /usr/local/lib/omp-vm/map-shared-dbs.sh
 
 # Pre-create the databases this OMP version is known to open, so the very
 # first launch never initializes WAL on the share itself.
-sudo -u vagrant bash -c 'mkdir -p /home/vagrant/.omp/agent && touch \
-  /home/vagrant/.omp/agent/agent.db /home/vagrant/.omp/agent/history.db \
-  /home/vagrant/.omp/agent/models.db'
+sudo -u dev bash -c 'mkdir -p /home/dev/.omp/agent && touch \
+  /home/dev/.omp/agent/agent.db /home/dev/.omp/agent/history.db \
+  /home/dev/.omp/agent/models.db'
 
 cat > /etc/systemd/system/omp-vm-map-dbs.service <<'UNIT'
 [Unit]
@@ -256,7 +257,7 @@ After=incus-agent.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/bash -c 'for i in $(seq 1 45); do findmnt -t virtiofs /home/vagrant/.omp >/dev/null 2>&1 && break; sleep 2; done; exec /usr/local/lib/omp-vm/map-shared-dbs.sh'
+ExecStart=/bin/bash -c 'for i in $(seq 1 45); do findmnt -t virtiofs /home/dev/.omp >/dev/null 2>&1 && break; sleep 2; done; exec /usr/local/lib/omp-vm/map-shared-dbs.sh'
 
 [Install]
 WantedBy=multi-user.target
@@ -267,7 +268,7 @@ cat > /etc/systemd/system/omp-vm-map-dbs.path <<'PATHUNIT'
 Description=Watch the shared OMP agent directory for new SQLite databases
 
 [Path]
-PathChanged=/home/vagrant/.omp/agent
+PathChanged=/home/dev/.omp/agent
 
 [Install]
 WantedBy=multi-user.target
@@ -323,4 +324,5 @@ SSHD_EFFECTIVE=$(sshd -T)
 grep -q '^x11forwarding yes$' <<<"$SSHD_EFFECTIVE" || fail "effective sshd config lost X11Forwarding"
 grep -q '^passwordauthentication no$' <<<"$SSHD_EFFECTIVE" || fail "effective sshd config lost PasswordAuthentication"
 systemctl restart ssh
+touch /usr/local/lib/omp-vm/.provision-ok
 echo "provision: done"
