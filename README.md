@@ -116,8 +116,9 @@ Run a single command in the VM (exit code is propagated):
 
 Configuration is taken from environment variables: `PROJECTS_DIR` (required
 when creating), `VM_NAME` (default `omp`), `VM_MEM` (MiB, default `8192`),
-`VM_CPUS` (default `4`), `INCUS_STORAGE_POOL` (default `default`), and
-`INCUS_NETWORK` (default `incusbr0`).
+`VM_CPUS` (default `4`), `VM_DISK` (GiB, root disk size, default `150`),
+`INCUS_STORAGE_POOL` (default `default`), and `INCUS_NETWORK` (default
+`incusbr0`).
 
 ### Locate your project inside the VM
 

@@ -74,6 +74,7 @@ class App:
             )
         self.mem, self.mem_given = parse_env_int("VM_MEM", 8192)
         self.cpus, self.cpus_given = parse_env_int("VM_CPUS", 4)
+        self.disk, self.disk_given = parse_env_int("VM_DISK", 150)
         self.pool = os.environ.get("INCUS_STORAGE_POOL") or "default"
         self.network = os.environ.get("INCUS_NETWORK") or "incusbr0"
         repo_id = hashlib.sha256(str(self.root).encode()).hexdigest()[:16]
@@ -447,6 +448,7 @@ class App:
             "omp_source": omp_canon,
             "storage_pool": self.pool,
             "network": self.network,
+            "root_size": f"{self.disk}GiB",
         }
 
     def instance_config(self, state, creation):
@@ -465,7 +467,7 @@ class App:
             },
             "devices": {
                 "root": {"type": "disk", "pool": creation["storage_pool"],
-                         "path": "/", "size": "40GiB"},
+                         "path": "/", "size": creation["root_size"]},
                 "eth0": {"type": "nic", "network": creation["network"],
                          "name": "eth0"},
                 "projects": {"type": "disk", "source": creation["projects_source"],
@@ -552,6 +554,14 @@ class App:
             raise VmError(
                 f"root disk pool {root.get('pool')!r} differs from creation "
                 f"manifest ({creation['storage_pool']!r}); storage changes "
+                "require destroy/recreate"
+            )
+        root_size = creation.get("root_size")
+        if root_size is not None and self.disk_given and \
+           root_size != f"{self.disk}GiB":
+            raise VmError(
+                f"VM_DISK {self.disk}GiB differs from the root disk this VM "
+                f"was created with ({root_size}); root disk size changes "
                 "require destroy/recreate"
             )
         eth0 = devices.get("eth0") or {}
@@ -978,7 +988,7 @@ def build_parser():
                formatter_class=argparse.RawDescriptionHelpFormatter,
                epilog=(
                    "environment: PROJECTS_DIR, VM_NAME, VM_MEM, VM_CPUS,\n"
-                   "             INCUS_STORAGE_POOL, INCUS_NETWORK\n"))
+                   "             VM_DISK, INCUS_STORAGE_POOL, INCUS_NETWORK\n"))
     p.add_argument("--version", action="version", version="vm 1.0")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("up", help="create/start, wait for readiness, "

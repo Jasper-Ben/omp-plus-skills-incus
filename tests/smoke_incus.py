@@ -157,6 +157,8 @@ def step_input_validation(fx):
                 fx.vm(["up"], env={"VM_MEM": "0"}, expect=None))
     expect_fail("invalid VM_CPUS rejected",
                 fx.vm(["up"], env={"VM_CPUS": "-2"}, expect=None))
+    expect_fail("invalid VM_DISK rejected",
+                fx.vm(["up"], env={"VM_DISK": "0"}, expect=None))
     after = incus_json("list", "--format", "json")
     check("no instance created by failed validations",
           [i["name"] for i in after] == [i["name"] for i in before])
@@ -184,6 +186,9 @@ def step_first_up(fx):
         capture_output=True, text=True).stdout)
     check("exact two-line raw.idmap", cfg["config"].get("raw.idmap") == want,
           f"(got {cfg['config'].get('raw.idmap')!r})")
+    check("root disk size defaults to 150GiB",
+          cfg["devices"]["root"].get("size") == "150GiB",
+          f"(got {cfg['devices']['root'].get('size')!r})")
     for target in (f"/home/dev/{fx.project.name}", "/home/dev/.omp"):
         out = fx.guest(shlex.join(["findmnt", "-nP", "-o", "FSTYPE",
                                    "-T", target])).stdout
