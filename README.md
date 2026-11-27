@@ -1,54 +1,87 @@
-# omp+skills vagrant
+# omp+skills Incus development VM
 
-A Vagrant setup for running [OMP](https://omp.sh/) with [mattpocock/skills](https://github.com/mattpocock/skills)
-inside an isolated libvirt VM.
+A small lifecycle CLI (`./vm`) for running [OMP](https://omp.sh/) with
+[mattpocock/skills](https://github.com/mattpocock/skills) inside an isolated
+Debian 13 virtual machine managed by [Incus](https://linuxcontainers.org/incus/).
 
-The host project directory is mounted into the VM, allowing agents to work on the
-project in a controlled environment while keeping dependencies and execution
-isolated from the host system.
+The host project directory is shared into the VM over virtiofs, allowing agents
+to work on the project in a controlled environment while keeping dependencies
+and execution isolated from the host system. Host files shared into the guest
+appear with your host UID/GID through an explicit virtiofs UID/GID mapping
+(guest `vagrant` UID/GID 1000 maps to your user).
 
 ## Requirements
 
 Install the following on the host machine before starting the VM:
 
-1. **Vagrant**
-2. **libvirt**
-3. **NFS server**
+1. **Incus** client and server 7.0.2 or newer (`incus` package; on Debian 13
+   it is available in `trixie-backports`)
+2. **A working QEMU/KVM** virtualization backend
+3. **Rust virtiofsd** with UID/GID translation support (`virtiofsd` package)
+4. **Python 3.11+** for the `./vm` launcher
 
-The setup uses libvirt as the VM provider and NFS to mount the project directory
-into the guest.
+Your user must be a member of the `incus-admin` group (never run `./vm` with
+`sudo`). The selected storage pool (`INCUS_STORAGE_POOL`, default `default`)
+and network (`INCUS_NETWORK`, default `incusbr0`) must already exist; the
+launcher never creates or modifies host Incus resources.
 
 ## Usage
 
 ### Start the VM
 
 Set `PROJECTS_DIR` to the project directory you want to mount into the VM,
-then start Vagrant:
+then start it:
 
 ```sh
-PROJECTS_DIR=<HOST_PATH_TO_PROJECT> vagrant up --provider=libvirt
+PROJECTS_DIR=<HOST_PATH_TO_PROJECT> ./vm up
 ```
 
 For example:
 
 ```sh
-PROJECTS_DIR=$HOME/src/my-project vagrant up --provider=libvirt
+PROJECTS_DIR=$HOME/src/my-project ./vm up
 ```
+
+`up` is idempotent: it creates the VM on first use, starts it when stopped,
+provisions a fresh guest once, and refreshes SSH integration. Installed data
+is preserved on every later run.
 
 ### Connect to the VM
 
 SSH into the VM:
 
 ```sh
-vagrant ssh
+./vm ssh
 ```
 
 Use X11 forwarding when browser-based login is required, for example when
 authenticating with an LLM provider:
 
 ```sh
-vagrant ssh -Y
+./vm ssh -Y
 ```
+
+Run a single command in the VM (exit code is propagated):
+
+```sh
+./vm ssh -- ls
+```
+
+### Lifecycle commands
+
+| Command | Purpose |
+| --- | --- |
+| `./vm up` | Create/start the VM, provision once, refresh SSH integration |
+| `./vm ssh [-X\|-Y] [-- COMMAND ...]` | Interactive login or remote command |
+| `./vm provision` | Re-run guest provisioning on a running VM |
+| `./vm halt` | Gracefully stop the VM (60s timeout) |
+| `./vm status` | Report Incus and provisioning state |
+| `./vm destroy [--yes]` | Stop and delete the VM (keeps shares and base image) |
+
+Configuration is taken from environment variables: `PROJECTS_DIR` (required
+when creating), `VM_NAME` (default `omp`), `VM_MEM` (MiB, default `8192`),
+`VM_CPUS` (default `4`), `INCUS_STORAGE_POOL` (default `default`), and
+`INCUS_NETWORK` (default `incusbr0`).
 
 ### Locate your project inside the VM
 
@@ -171,4 +204,10 @@ See [here](https://github.com/mattpocock/skills) on the usage of the preinstalle
 
 - Use the Nix flake approach for project dependencies that should be reproducible.
 - Use `apt-get` for ad-hoc tools or debugging inside the VM.
-- Use `vagrant ssh -X` only when X11 forwarding is required.
+- Use `./vm ssh -X` only when X11 forwarding is required.
+- Your host `~/.omp` is shared into the VM at `/home/vagrant/.omp`, so OMP
+  configuration and skills persist across VM recreation.
+- Because only the development identity is mapped into the shares, running
+  `sudo` in the VM against a shared file can be denied (`Input/output error`).
+  This is intentional: guest root is deliberately unmapped. Use `./vm ssh`
+  (the mapped `vagrant` identity) for work on shared files.

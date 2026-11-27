@@ -1,0 +1,1016 @@
+#!/usr/bin/env python3
+"""Lifecycle manager for the OMP development VM, backed by a local Incus daemon.
+
+Standard library only. All Incus invocations are pinned to the local daemon and
+the `default` project via --force-local --project default so host paths in
+virtiofs devices can never be reinterpreted by a remote or another project.
+"""
+
+import argparse
+import fcntl
+import getpass
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+NAME_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+MIN_INCUS = (7, 0, 2)
+BASE_IMAGE = "images:debian/13/cloud"
+GUEST_USER = "vagrant"
+GUEST_UID = 1000
+READY_TIMEOUT = 300
+READY_INTERVAL = 2
+OWNER_KEY = "user.omp-vm.owner"
+PROV_KEY = "user.omp-vm.provisioned"
+
+
+class UsageError(Exception):
+    """Bad input from the caller; exit code 2."""
+
+
+class VmError(Exception):
+    """Operational failure; exit code 1."""
+
+
+class QuietError(Exception):
+    """Failure whose message was already streamed; exit code preserved."""
+
+
+def parse_env_int(var, default):
+    raw = os.environ.get(var)
+    if raw is None or raw == "":
+        return default, False
+    try:
+        value = int(raw)
+    except ValueError:
+        raise UsageError(f"{var} must be a positive integer, got: {raw!r}")
+    if value <= 0:
+        raise UsageError(f"{var} must be a positive integer, got: {raw!r}")
+    return value, True
+
+
+class App:
+    def __init__(self):
+        self.root = Path(__file__).resolve().parent
+        self.provision_script = self.root / "provision.sh"
+        self.uid = os.getuid()
+        self.gid = os.getgid()
+        self.name = os.environ.get("VM_NAME") or "omp"
+        if not NAME_RE.match(self.name):
+            raise UsageError(
+                "VM_NAME must match ^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$ "
+                f"(got {self.name!r})"
+            )
+        self.mem, self.mem_given = parse_env_int("VM_MEM", 8192)
+        self.cpus, self.cpus_given = parse_env_int("VM_CPUS", 4)
+        self.pool = os.environ.get("INCUS_STORAGE_POOL") or "default"
+        self.network = os.environ.get("INCUS_NETWORK") or "incusbr0"
+        repo_id = hashlib.sha256(str(self.root).encode()).hexdigest()[:16]
+        state_home = Path(
+            os.environ.get("XDG_STATE_HOME")
+            or Path.home().as_posix() + "/.local/state"
+        ).absolute()
+        self.state_root = state_home / "omp-vm"
+        self.state_dir = self.state_root / repo_id / self.name
+        self.incus = shutil.which("incus")
+
+    # ---------- subprocess helpers ----------
+
+    def run(self, argv, *, capture=False, input=None, check=True, inherit=False):
+        if capture:
+            proc = subprocess.run(
+                argv, input=input, capture_output=True, text=True
+            )
+        elif inherit:
+            proc = subprocess.run(argv, input=input)
+        else:
+            proc = subprocess.run(
+                argv,
+                input=input,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        if check and proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip() if capture else (
+                (proc.stderr or "").strip()
+            )
+            raise VmError(
+                f"command failed ({proc.returncode}): {shlex.join(argv)}"
+                + (f"\n{detail}" if detail else "")
+            )
+        return proc
+
+    def run_incus(self, *args, **kw):
+        if not self.incus:
+            raise VmError(
+                "the 'incus' client was not found on PATH; install Incus "
+                f"{MIN_INCUS[0]}.{MIN_INCUS[1]}.{MIN_INCUS[2]} or newer"
+            )
+        return self.run(
+            [self.incus, "--force-local", "--project", "default", *args], **kw
+        )
+
+    # ---------- state ----------
+
+    def _state_file(self):
+        return self.state_dir / "state.json"
+
+    def ensure_state_dir(self):
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.state_dir, 0o700)
+        for parent in [self.state_root, self.state_root.parent]:
+            pass
+        return self.state_dir
+
+    def load_state(self):
+        path = self._state_file()
+        if not path.exists():
+            return None
+        try:
+            state = json.loads(path.read_text())
+        except (OSError, ValueError) as exc:
+            raise VmError(
+                f"management state {path} is unreadable or malformed: {exc}; "
+                "restore it manually rather than regenerating credentials"
+            )
+        if not isinstance(state, dict) or not isinstance(
+            state.get("owner_id"), str
+        ):
+            raise VmError(f"management state {path} is malformed")
+        return state
+
+    def save_state(self, state):
+        self.ensure_state_dir()
+        path = self._state_file()
+        fd, tmp = tempfile.mkstemp(dir=self.state_dir, prefix=".state.")
+        try:
+            with os.fdopen(fd, "w") as fh:
+                json.dump(state, fh, indent=1, sort_keys=True)
+                fh.write("\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+    def lock(self):
+        self.ensure_state_dir()
+        self._lock_fh = open(self.state_dir / "lock", "w")
+        os.chmod(self.state_dir / "lock", 0o600)
+        try:
+            fcntl.flock(self._lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise VmError(
+                f"another ./vm operation is in progress for {self.name!r}"
+            )
+
+    def unlock(self):
+        fh = getattr(self, "_lock_fh", None)
+        if fh:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+            fh.close()
+            self._lock_fh = None
+
+    # ---------- credentials ----------
+
+    def key_paths(self):
+        return self.state_dir / "id_ed25519", self.state_dir / "id_ed25519.pub"
+
+    def known_hosts_path(self):
+        return self.state_dir / "known_hosts"
+
+    def require_client_key(self, state):
+        priv, pub = self.key_paths()
+        if priv.exists():
+            return
+        if self.list_instance() is not None or (
+            isinstance(state, dict) and state.get("creation") is not None
+        ):
+            raise VmError(
+                f"client key {priv} is missing for an existing managed VM; "
+                "restore it deliberately (destroy + recreate) rather than "
+                "regenerating credentials silently"
+            )
+
+    def ensure_client_key(self):
+        priv, _ = self.key_paths()
+        self.ensure_state_dir()
+        if not priv.exists():
+            self.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(priv)]
+            )
+            os.chmod(priv, 0o600)
+
+    # ---------- instance discovery / ownership ----------
+
+    def list_instance(self, check=True):
+        try:
+            proc = self.run_incus("list", self.name, "--format", "json", capture=True,
+                              check=False)
+        except VmError:
+            if check:
+                raise
+            return None
+        if proc.returncode != 0:
+            if check:
+                raise VmError(
+                    "cannot list Incus instances (is the daemon running and "
+                    f"are you in the incus-admin group?):\n{proc.stderr.strip()}"
+                )
+            return None
+        for inst in json.loads(proc.stdout):
+            if inst.get("name") == self.name:
+                return inst
+        return None
+
+    def require_owned(self, state, *, need_running=False):
+        inst = self.list_instance()
+        if inst is None:
+            raise VmError(
+                f"instance {self.name!r} does not exist; run ./vm up first"
+            )
+        if inst.get("type") != "virtual-machine":
+            raise VmError(
+                f"instance {self.name!r} is type {inst.get('type')!r}, not "
+                "virtual-machine; refusing to touch it"
+            )
+        token = (inst.get("config") or {}).get(OWNER_KEY)
+        if state is None or token != state.get("owner_id"):
+            raise VmError(
+                f"instance {self.name!r} exists but its {OWNER_KEY} token "
+                "does not match local management state; this is an ownership "
+                "conflict, not an adoption opportunity"
+            )
+        if need_running and inst.get("status") != "Running":
+            raise VmError(f"instance {self.name!r} is not running")
+        return inst
+
+    def get_config_json(self):
+        proc = self.run([self.incus, "--force-local", "query",
+                         f"/1.0/instances/{self.name}?expanded=true"],
+                        capture=True)
+        return json.loads(proc.stdout)
+
+    # ---------- prerequisites ----------
+
+    def require_identity(self):
+        if self.uid == 0 or self.gid == 0:
+            raise VmError(
+                "refusing to run as root; run ./vm as your normal user who is "
+                "a member of the incus-admin group"
+            )
+        try:
+            user = getpass.getuser()
+        except Exception:
+            user = f"uid={self.uid}"
+        groups = os.getgrouplist(user, self.gid)
+        try:
+            import grp
+            admin_gid = grp.getgrnam("incus-admin").gr_gid
+            if admin_gid not in groups:
+                raise VmError(
+                    f"user {user} is not in the incus-admin group; add it "
+                    "with 'sudo usermod -aG incus-admin " + user + "' "
+                    "(do not run ./vm with sudo)"
+                )
+        except ImportError:
+            pass
+
+    def require_server(self):
+        if not self.incus:
+            raise VmError(
+                "the 'incus' client was not found on PATH; install Incus "
+                "7.0.2 or newer (see README)"
+            )
+        proc = self.run([self.incus, "--force-local", "query", "/1.0"],
+                        capture=True, check=False)
+        if proc.returncode != 0:
+            raise VmError(
+                "cannot reach the local Incus daemon "
+                f"(--force-local --project default):\n{proc.stderr.strip()}"
+            )
+        ver = (json.loads(proc.stdout).get("environment") or {}).get(
+            "server_version", ""
+        )
+        core = re.split(r"[-+~]", ver)[0]
+        parts = tuple(int(p) for p in core.split(".")[:3])
+        if len(parts) < 3 or parts < MIN_INCUS:
+            raise VmError(
+                f"Incus server {ver!r} is older than {MIN_INCUS}; "
+                "virtiofs UID/GID translation requires 7.0.2 or newer"
+            )
+
+    def require_shared_resources(self):
+        pools = self.run_incus("storage", "list", "--format", "json", capture=True,
+                           check=False)
+        if pools.returncode != 0:
+            raise VmError(f"cannot list Incus storage pools: {pools.stderr}")
+        if not any(p["name"] == self.pool for p in json.loads(pools.stdout)):
+            raise VmError(
+                f"storage pool {self.pool!r} does not exist on the local "
+                "daemon; create it yourself or set INCUS_STORAGE_POOL"
+            )
+        nets = self.run_incus("network", "list", "--format", "json", capture=True,
+                          check=False)
+        if nets.returncode != 0:
+            raise VmError(f"cannot list Incus networks: {nets.stderr}")
+        if not any(n["name"] == self.network for n in json.loads(nets.stdout)):
+            raise VmError(
+                f"network {self.network!r} does not exist on the local daemon; "
+                "create it yourself or set INCUS_NETWORK"
+            )
+
+    # ---------- image pin ----------
+
+    def alias_name(self, owner_id):
+        return f"omp-base-{owner_id}"
+
+    def find_image_by_alias(self, alias):
+        proc = self.run_incus("image", "list", "--format", "json", capture=True)
+        for img in json.loads(proc.stdout):
+            names = [a.get("name") for a in img.get("aliases") or []]
+            if alias in names:
+                return img
+        return None
+
+    def find_image_by_fingerprint(self, fingerprint):
+        # `incus image list --fingerprint` is a boolean "print fingerprints
+        # only" flag, not a filter; filter client-side instead.
+        proc = self.run_incus("image", "list", "--format", "json", capture=True)
+        for img in json.loads(proc.stdout):
+            if img.get("fingerprint") == fingerprint:
+                return img
+        return None
+
+    def ensure_image_pin(self, state):
+        """Guarantee a local pinned base image for this owner token."""
+        owner = state["owner_id"]
+        alias = self.alias_name(owner)
+        fp = state.get("image_fingerprint")
+        if fp:
+            img = self.find_image_by_fingerprint(fp)
+            if img is None:
+                raise VmError(
+                    f"pinned base image {fp[:12]} is absent from the local "
+                    "daemon; restore that image before recreating the VM "
+                    "(this tool will not silently pick a newer build)"
+                )
+            if self.find_image_by_alias(alias) is None:
+                self.run_incus("image", "alias", alias, fp)
+            return fp
+        img = self.find_image_by_alias(alias)
+        if img is None:
+            self.run([self.incus, "--force-local", "--project", "default",
+                      "image", "copy", BASE_IMAGE, "local:", "--vm",
+                      "--auto-update=false", f"--alias={alias}"], inherit=True)
+            img = self.find_image_by_alias(alias)
+            if img is None:
+                raise VmError(f"image copy succeeded but alias {alias} is "
+                              "not visible; investigate before retrying")
+        fp = img["fingerprint"]
+        state["image_fingerprint"] = fp
+        self.save_state(state)
+        return fp
+
+    # ---------- configuration validation ----------
+
+    def check_path_chars(self, label, value):
+        if any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise UsageError(f"{label} contains control characters")
+
+    def canonical_share(self, raw, label):
+        self.check_path_chars(label, raw)
+        normalized = os.path.normpath(raw)
+        path = Path(normalized)
+        if not path.is_dir():
+            raise UsageError(f"{label} is not an existing directory: {raw!r}")
+        if not os.access(path, os.R_OK | os.W_OK):
+            raise UsageError(f"{label} is not readable and writable: {raw!r}")
+        canonical = str(Path(os.path.realpath(normalized)))
+        return canonical, Path(normalized).name
+
+    def validate_shares(self, projects_canon, projects_target, omp_canon):
+        for label, p in (("PROJECTS_DIR", projects_canon), ("$HOME/.omp", omp_canon)):
+            self.check_path_chars(label, p)
+        base = Path(projects_target).name
+        if not base or base == "." or base.startswith("."):
+            raise UsageError(
+                f"project basename {base!r} is unusable for a guest mount "
+                "under /home/vagrant (empty, '.', or hidden names would "
+                "replace guest home configuration)"
+            )
+        for a, b in ((projects_canon, omp_canon),):
+            if a == b or a.startswith(b + "/") or b.startswith(a + "/"):
+                raise UsageError(
+                    f"project share {a!r} and OMP share {b!r} overlap"
+                )
+        state_root = str(Path(os.path.realpath(self.state_root)))
+        for share in (projects_canon, omp_canon):
+            if share == state_root or share.startswith(state_root + "/") or \
+               state_root.startswith(share + "/"):
+                raise UsageError(
+                    f"share {share!r} overlaps the management state root "
+                    f"{state_root!r}"
+                )
+
+    # ---------- creation ----------
+
+    def build_creation(self):
+        projects = os.environ.get("PROJECTS_DIR")
+        if projects is None or projects == "":
+            raise UsageError(
+                "PROJECTS_DIR must be set when creating the VM "
+                "(e.g. PROJECTS_DIR=$HOME/src/my-project ./vm up)"
+            )
+        projects_canon, projects_base = self.canonical_share(
+            projects, "PROJECTS_DIR"
+        )
+        omp_raw = Path.home().as_posix() + "/.omp"
+        omp_canon, _ = self.canonical_share(omp_raw, "$HOME/.omp")
+        self.validate_shares(projects_canon, "/home/vagrant/" + projects_base,
+                             omp_canon)
+        return {
+            "projects_source": projects_canon,
+            "projects_target": "/home/vagrant/" + projects_base,
+            "omp_source": omp_canon,
+            "storage_pool": self.pool,
+            "network": self.network,
+        }
+
+    def instance_config(self, state, creation):
+        cfg = {
+            "config": {
+                "limits.cpu": str(self.cpus),
+                "limits.memory": f"{self.mem}MiB",
+                "boot.autostart": "false",
+                "migration.stateful": "false",
+                OWNER_KEY: state["owner_id"],
+                PROV_KEY: "false",
+                "raw.idmap": f"uid {self.uid} {GUEST_UID}\ngid {self.gid} {GUEST_UID}",
+                "cloud-init.user-data": "#cloud-config\n" + json.dumps(
+                    {"users": [], "hostname": "omp", "preserve_hostname": False}
+                ),
+            },
+            "devices": {
+                "root": {"type": "disk", "pool": creation["storage_pool"],
+                         "path": "/", "size": "40GiB"},
+                "eth0": {"type": "nic", "network": creation["network"],
+                         "name": "eth0"},
+                "projects": {"type": "disk", "source": creation["projects_source"],
+                             "path": creation["projects_target"],
+                             "io.bus": "virtiofs", "required": "true",
+                             "readonly": "false"},
+                "omp-state": {"type": "disk", "source": creation["omp_source"],
+                              "path": "/home/vagrant/.omp",
+                              "io.bus": "virtiofs", "required": "true",
+                              "readonly": "false"},
+            },
+        }
+        return json.dumps(cfg)
+
+    def create_instance(self, state, creation):
+        # Persist the creation manifest BEFORE any instance mutation.
+        state["creation"] = creation
+        self.save_state(state)
+        fingerprint = self.ensure_image_pin(state)
+        proc = self.run_incus("create", fingerprint, self.name, "--vm",
+                          "--no-profiles", input=self.instance_config(state,
+                                                                      creation),
+                          capture=True, check=False)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            hint = ""
+            if "virtiofs" in detail.lower():
+                hint = ("\nhint: a Rust virtiofsd with UID/GID translation "
+                        "support is required; install/enable it and retry. "
+                        "This tool will not fall back to 9p.")
+            raise VmError(f"failed to create instance {self.name!r}:{detail}"
+                          + hint)
+
+    # ---------- verification of existing instance ----------
+
+    def verify_instance(self, state, inst):
+        cfg = self.get_config_json()
+        config = cfg.get("config") or {}
+        devices = cfg.get("devices") or {}
+        creation = state.get("creation")
+        if not isinstance(creation, dict):
+            raise VmError(
+                "management state has no creation manifest; restore it before "
+                "touching this VM"
+            )
+        want_idmap = f"uid {self.uid} {GUEST_UID}\ngid {self.gid} {GUEST_UID}"
+        if config.get("raw.idmap") != want_idmap:
+            raise VmError(
+                f"raw.idmap on the instance is {config.get('raw.idmap')!r}; "
+                f"expected the caller's mapping {want_idmap!r}. Fix it "
+                "deliberately with the incus CLI; ./vm will not rewrite it."
+            )
+        # exactly the intended two shared-directory virtiofs devices
+        shares = {n: d for n, d in devices.items()
+                  if d.get("type") == "disk" and d.get("source")}
+        expected = {
+            "projects": (creation["projects_source"],
+                         creation["projects_target"]),
+            "omp-state": (creation["omp_source"], "/home/vagrant/.omp"),
+        }
+        if set(shares) != set(expected):
+            raise VmError(
+                f"shared-directory devices are {sorted(shares)}; expected "
+                f"exactly {sorted(expected)} (extra host shares or inherited "
+                "profiles are not allowed)"
+            )
+        for name, (source, target) in expected.items():
+            dev = shares[name]
+            if dev.get("io.bus") != "virtiofs":
+                raise VmError(f"device {name} io.bus is {dev.get('io.bus')!r},"
+                              " expected virtiofs")
+            src = dev.get("source")
+            if src != source and os.path.realpath(src or "") != source:
+                raise VmError(
+                    f"device {name} source {src!r} differs from the persisted "
+                    f"creation manifest ({source!r}); destroy/recreate "
+                    "deliberately if this change was intended"
+                )
+            if dev.get("path") != target:
+                raise VmError(f"device {name} path {dev.get('path')!r} != "
+                              f"expected {target!r}")
+        root = devices.get("root") or {}
+        if root.get("pool") != creation["storage_pool"]:
+            raise VmError(
+                f"root disk pool {root.get('pool')!r} differs from creation "
+                f"manifest ({creation['storage_pool']!r}); storage changes "
+                "require destroy/recreate"
+            )
+        eth0 = devices.get("eth0") or {}
+        if eth0.get("network") != creation["network"]:
+            raise VmError(
+                f"nic network {eth0.get('network')!r} differs from creation "
+                f"manifest ({creation['network']!r}); network changes require "
+                "destroy/recreate"
+            )
+        running = inst.get("status") == "Running"
+        for key, want, given, label in (
+            ("limits.cpu", str(self.cpus), self.cpus_given, "VM_CPUS"),
+            ("limits.memory", f"{self.mem}MiB", self.mem_given, "VM_MEM"),
+        ):
+            have = config.get(key)
+            if given and have != (str(self.cpus) if key == "limits.cpu"
+                                  else f"{self.mem}MiB"):
+                if running:
+                    raise VmError(
+                        f"{label} change while the VM is running is rejected; "
+                        "halt it first"
+                    )
+                self.run_incus("config", "set", self.name, key,
+                           str(self.cpus) if key == "limits.cpu"
+                           else f"{self.mem}MiB")
+        # projects device source vs caller-supplied PROJECTS_DIR
+        projects = os.environ.get("PROJECTS_DIR")
+        if projects:
+            canon = Path(os.path.realpath(projects)).as_posix()
+            if canon != creation["projects_source"] or \
+               ("/home/vagrant/" + Path(os.path.normpath(projects)).name) != \
+               creation["projects_target"]:
+                raise UsageError(
+                    f"PROJECTS_DIR {projects!r} does not match the existing "
+                    f"VM's share ({creation['projects_source']!r} -> "
+                    f"{creation['projects_target']!r}); destroy the VM "
+                    "deliberately and recreate it if this change is intended"
+                )
+
+    # ---------- readiness & provisioning ----------
+
+    def start(self):
+        self.run_incus("start", self.name)
+
+    def wait_ready(self):
+        deadline = time.monotonic() + READY_TIMEOUT
+        last = None
+        while time.monotonic() < deadline:
+            proc = self.run_incus("exec", self.name, "--", "cloud-init", "status",
+                              "--format", "json", capture=True, check=False)
+            data = None
+            raw = (proc.stdout or "").strip()
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                for line in raw.splitlines():
+                    line = line.strip()
+                    if line.startswith("{"):
+                        try:
+                            data = json.loads(line)
+                        except ValueError:
+                            data = None
+                        break
+            if data is not None:
+                last = data
+                status = data.get("status")
+                extended = data.get("extended_status")
+                errors = data.get("errors") or []
+                if status == "done" and extended == "done" and not errors:
+                    return
+                if status in ("error", "disabled") or \
+                   (extended and extended.startswith("error")) or errors:
+                    raise VmError(
+                        "cloud-init reported a failure state: "
+                        + json.dumps({k: data.get(k) for k in
+                                      ("status", "extended_status",
+                                       "errors", "detail")})
+                    )
+            time.sleep(READY_INTERVAL)
+        raise VmError(
+            f"timed out after {READY_TIMEOUT}s waiting for cloud-init on "
+            f"instance {self.name!r}; the instance is preserved for "
+            f"diagnosis (last status: {json.dumps(last) if last else 'n/a'})"
+        )
+
+    def run_provision(self, state):
+        creation = state["creation"]
+        self.run_incus("config", "set", self.name, PROV_KEY, "false")
+        self.run_incus("file", "push", "--create-dirs", "--uid", "0", "--gid", "0",
+                   "--mode", "0755", str(self.provision_script),
+                   f"{self.name}/usr/local/lib/omp-vm/provision.sh")
+        proc = self.run_incus("exec", "-T", "--cwd", "/root", self.name, "--",
+                          "/bin/bash", "/usr/local/lib/omp-vm/provision.sh",
+                          creation["projects_target"], check=False, inherit=True)
+        if proc.returncode != 0:
+            raise VmError(
+                f"guest provisioning failed with exit code {proc.returncode}; "
+                f"instance {self.name!r} is preserved for diagnosis and the "
+                "script is not retried automatically"
+            )
+
+    def refresh_ssh_integration(self, state):
+        priv, pub = self.key_paths()
+        if not priv.exists() or not pub.exists():
+            raise VmError(f"client key pair under {self.state_dir} is missing")
+        self.run_incus("exec", self.name, "--", "/bin/bash", "-c",
+                   "mkdir -p /home/vagrant/.ssh && chown 1000:1000 "
+                   "/home/vagrant/.ssh && chmod 0700 /home/vagrant/.ssh")
+        self.run_incus("file", "push", "--uid", str(GUEST_UID),
+                   "--gid", str(GUEST_UID), "--mode", "0600", str(pub),
+                   f"{self.name}/home/vagrant/.ssh/authorized_keys")
+        # Known-hosts passthrough (legacy file-provisioner behavior).
+        host_kh = Path.home() / ".ssh" / "known_hosts"
+        tmp = None
+        try:
+            if host_kh.exists():
+                st = None
+                try:
+                    st = host_kh.stat()
+                except OSError as exc:
+                    raise VmError(f"host {host_kh} is present but unreadable: {exc}")
+                import stat as statmod
+                if not statmod.S_ISREG(st.st_mode):
+                    raise VmError(f"host {host_kh} is not a regular file")
+                try:
+                    data = host_kh.read_bytes()
+                except OSError as exc:
+                    raise VmError(f"host {host_kh} is unreadable: {exc}")
+            else:
+                data = b""
+            fd, tmp = tempfile.mkstemp()
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.chmod(tmp, 0o600)
+            self.run_incus("file", "push", "--uid", str(GUEST_UID),
+                       "--gid", str(GUEST_UID), "--mode", "0600", tmp,
+                       f"{self.name}/home/vagrant/.ssh/known_hosts")
+        finally:
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
+        # Trust the VM host key through the authenticated agent channel.
+        proc = self.run_incus("exec", self.name, "--", "cat",
+                          "/etc/ssh/ssh_host_ed25519_key.pub", capture=True)
+        fields = proc.stdout.split()
+        if len(fields) < 2 or not fields[0].startswith("ssh-"):
+            raise VmError("unexpected ssh_host_ed25519_key.pub contents")
+        alias = f"omp-{state['owner_id']}"
+        entry = f"{alias} {fields[0]} {fields[1]}\n"
+        kh = self.known_hosts_path()
+        lines = []
+        if kh.exists():
+            lines = [ln for ln in kh.read_text().splitlines()
+                     if ln and not ln.startswith(f"{alias} ")
+                     and not ln.startswith(f"[{alias}]")]
+        lines.append(entry.rstrip("\n"))
+        kh.write_text("\n".join(lines) + "\n")
+        os.chmod(kh, 0o600)
+
+    def ssh_argv(self, state, command=None, forward=None, tty=True):
+        priv, _ = self.key_paths()
+        alias = f"omp-{state['owner_id']}"
+        proxy = shlex.join([
+            self.incus, "--force-local", "--project", "default",
+            "exec", "-T", self.name, "--",
+            "/usr/bin/nc", "127.0.0.1", "22",
+        ])
+
+        def esc(p):
+            return str(p).replace("%", "%%")
+
+        argv = [
+            "ssh", "-F", "/dev/null",
+            "-o", f"ProxyCommand={proxy}",
+            "-o", f"HostKeyAlias={alias}",
+            "-o", f"UserKnownHostsFile={esc(self.known_hosts_path())}",
+            "-o", f"IdentityFile={esc(priv)}",
+            "-o", "IdentitiesOnly=yes",
+            "-o", "IdentityAgent=none",
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=yes",
+        ]
+        if forward == "X":
+            argv.append("-X")
+        elif forward == "Y":
+            argv.append("-Y")
+        if tty and command is None:
+            argv.append("-t")
+        argv.append(f"{GUEST_USER}@localhost")
+        if command is not None:
+            argv += [command] if isinstance(command, str) else list(command)
+        return argv
+
+    def ssh_run(self, state, command, *, capture=False, check=True,
+                inherit=False):
+        argv = self.ssh_argv(state, command=command, tty=False)
+        return self.run(argv, capture=capture, check=check)
+
+    def require_mounts(self, state):
+        creation = state["creation"]
+        for target in (creation["projects_target"], "/home/vagrant/.omp"):
+            proc = self.ssh_run(state, shlex.join(
+                ["findmnt", "-nP", "-o", "FSTYPE", "-T", target]),
+                                capture=True, check=False)
+            fstype = proc.stdout.strip().split("=", 1)[-1].strip('"')
+            if proc.returncode != 0 or fstype != "virtiofs":
+                raise VmError(
+                    f"{target} is not mounted as virtiofs in the guest; "
+                    "investigate the shared-directory devices, this tool "
+                    "will not fall back to another backend"
+                )
+
+    def mark_provisioned(self, state):
+        proc = self.ssh_run(state, ["id", "-u"], capture=True, check=False)
+        if proc.returncode != 0 or proc.stdout.strip() != str(GUEST_UID):
+            raise VmError(
+                "verification SSH did not return uid 1000: "
+                + (proc.stdout.strip() or proc.stderr.strip())
+            )
+        self.run_incus("config", "set", self.name, PROV_KEY, "true")
+
+    # ---------- commands ----------
+
+    def cmd_up(self):
+        self.require_identity()
+        self.require_server()
+        self.lock()
+        try:
+            state = self.load_state()
+            inst = self.list_instance()
+            if state is None and inst is None:
+                state = {"owner_id": secrets.token_hex(16),
+                         "image_fingerprint": None, "creation": None}
+                self.save_state(state)
+            elif state is None and inst is not None:
+                raise VmError(
+                    f"instance {self.name!r} exists but no management state "
+                    f"under {self.state_dir}; refusing to adopt it"
+                )
+            self.require_client_key(state)
+            if inst is None:
+                self.ensure_client_key()
+                self.require_shared_resources()
+                creation = self.build_creation()
+                self.create_instance(state, creation)
+                inst = self.list_instance()
+            else:
+                if state.get("creation") is None:
+                    raise VmError("management state is missing its creation "
+                                  "manifest")
+                self.ensure_client_key()
+                self.require_shared_resources()
+                self.verify_instance(state, inst)
+            if inst.get("status") != "Running":
+                self.start()
+            self.wait_ready()
+            if (inst.get("config") or {}).get(PROV_KEY) != "true":
+                self.run_provision(state)
+            self.refresh_ssh_integration(state)
+            self.require_mounts(state)
+            self.mark_provisioned(state)
+        finally:
+            self.unlock()
+        print(f"{self.name}: ready")
+
+    def cmd_provision(self):
+        self.require_identity()
+        self.require_server()
+        self.lock()
+        try:
+            state = self.load_state()
+            if state is None:
+                raise VmError(f"no management state for {self.name!r}")
+            self.require_client_key(state)
+            inst = self.require_owned(state)
+            if inst.get("status") != "Running":
+                raise VmError(f"instance {self.name!r} is not running; run "
+                              "./vm up first")
+            self.verify_instance(state, inst)
+            self.wait_ready()
+            self.run_provision(state)
+            self.refresh_ssh_integration(state)
+            self.mark_provisioned(state)
+        finally:
+            self.unlock()
+        print(f"{self.name}: provisioned")
+
+    def cmd_ssh(self, forward, command):
+        self.require_identity()
+        self.require_server()
+        self.lock()
+        try:
+            state = self.load_state()
+            if state is None:
+                raise VmError(f"no management state for {self.name!r}")
+            self.require_client_key(state)
+            inst = self.require_owned(state)
+            if inst.get("status") != "Running":
+                raise VmError(
+                    f"instance {self.name!r} is not running; run ./vm up "
+                    "(ssh never starts the VM implicitly)"
+                )
+            if (inst.get("config") or {}).get(PROV_KEY) != "true":
+                raise VmError(
+                    f"instance {self.name!r} is not provisioned yet; run "
+                    "./vm up"
+                )
+            self.verify_instance(state, inst)
+            argv = self.ssh_argv(state, command=command, forward=forward)
+        finally:
+            self.unlock()
+        proc = subprocess.run(argv)
+        raise SystemExit(proc.returncode)
+
+    def cmd_halt(self):
+        self.require_identity()
+        self.require_server()
+        self.lock()
+        try:
+            state = self.load_state()
+            inst = self.list_instance()
+            if inst is None:
+                print(f"{self.name}: not-created (no-op)")
+                return
+            if state is None or inst.get("config", {}).get(OWNER_KEY) != \
+                    state.get("owner_id") or \
+                    inst.get("type") != "virtual-machine":
+                raise VmError(
+                    f"instance {self.name!r} is not owned by this checkout; "
+                    "leaving it untouched"
+                )
+            if inst.get("status") != "Running":
+                print(f"{self.name}: already stopped (no-op)")
+                return
+            proc = self.run_incus("stop", "--timeout", "60", self.name,
+                              capture=True, check=False)
+            if proc.returncode != 0:
+                raise VmError(
+                    f"graceful stop failed: {proc.stderr.strip()} (no forced "
+                    "stop was attempted)"
+                )
+            print(f"{self.name}: stopped")
+        finally:
+            self.unlock()
+
+    def cmd_status(self):
+        self.require_identity()
+        self.require_server()
+        inst = self.list_instance()
+        if inst is None:
+            print(f"{self.name}: not-created")
+            return
+        prov = "?"
+        state = self.load_state()
+        owned = state is not None and (inst.get("config") or {}).get(
+            OWNER_KEY) == state.get("owner_id")
+        if owned:
+            prov = (inst.get("config") or {}).get(PROV_KEY, "?")
+        print(f"{self.name}: state={inst.get('status')} provisioned={prov} "
+              f"type={inst.get('type')} owned={owned}")
+
+    def cmd_destroy(self, assume_yes):
+        self.require_identity()
+        self.require_server()
+        self.lock()
+        try:
+            state = self.load_state()
+            inst = self.list_instance()
+            if inst is None:
+                print(f"{self.name}: not-created (no-op)")
+                return
+            if state is None or inst.get("config", {}).get(OWNER_KEY) != \
+                    state.get("owner_id") or \
+                    inst.get("type") != "virtual-machine":
+                raise VmError(
+                    f"instance {self.name!r} is not owned by this checkout; "
+                    "refusing to destroy it"
+                )
+            if not assume_yes:
+                if not sys.stdin.isatty():
+                    raise UsageError(
+                        "destroy needs confirmation; pass --yes for "
+                        "noninteractive use"
+                    )
+                answer = input(
+                    f"destroy VM {self.name!r} (guest-local data only; shared "
+                    "directories and the pinned image are kept)? [y/N] "
+                )
+                if answer.strip().lower() not in ("y", "yes"):
+                    print("aborted")
+                    return
+            if inst.get("status") == "Running":
+                proc = self.run_incus("stop", "--timeout", "60", self.name,
+                                  capture=True, check=False)
+                if proc.returncode != 0:
+                    raise VmError("could not stop the instance: "
+                                  + proc.stderr.strip())
+            self.run_incus("delete", self.name)
+            # Keep owner_id, fingerprint, creation, keys and known_hosts.
+            print(f"{self.name}: destroyed")
+        finally:
+            self.unlock()
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise UsageError(message)
+
+
+def build_parser():
+    p = Parser(prog="./vm", description=__doc__.splitlines()[0],
+               formatter_class=argparse.RawDescriptionHelpFormatter,
+               epilog=(
+                   "environment: PROJECTS_DIR, VM_NAME, VM_MEM, VM_CPUS,\n"
+                   "             INCUS_STORAGE_POOL, INCUS_NETWORK\n"))
+    p.add_argument("--version", action="version", version="vm 1.0")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("up", help="create/start, wait for readiness, "
+                              "provision if needed, refresh SSH integration")
+    sp = sub.add_parser("ssh", help="SSH into the running VM")
+    g = sp.add_mutually_exclusive_group()
+    g.add_argument("-X", dest="forward", action="store_const", const="X")
+    g.add_argument("-Y", dest="forward", action="store_const", const="Y")
+    sp.add_argument("command", nargs=argparse.REMAINDER)
+    sp.set_defaults(forward=None)
+    sub.add_parser("provision", help="re-run guest provisioning on a running VM")
+    sub.add_parser("halt", help="gracefully stop the VM (60s timeout)")
+    sub.add_parser("status", help="report state and provisioning status")
+    dp = sub.add_parser("destroy", help="stop and delete the owned VM")
+    dp.add_argument("--yes", action="store_true")
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+        app = App()
+        if args.cmd == "up":
+            app.cmd_up()
+        elif args.cmd == "ssh":
+            command = args.command
+            if command and command[:1] == ["--"]:
+                command = command[1:]
+            app.cmd_ssh(args.forward, command or None)
+        elif args.cmd == "provision":
+            app.cmd_provision()
+        elif args.cmd == "halt":
+            app.cmd_halt()
+        elif args.cmd == "status":
+            app.cmd_status()
+        elif args.cmd == "destroy":
+            app.cmd_destroy(args.yes)
+        return 0
+    except UsageError as exc:
+        print(f"vm: {exc}", file=sys.stderr)
+        return 2
+    except VmError as exc:
+        print(f"vm: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
