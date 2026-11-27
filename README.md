@@ -25,6 +25,42 @@ Your user must be a member of the `incus-admin` group (never run `./vm` with
 and network (`INCUS_NETWORK`, default `incusbr0`) must already exist; the
 launcher never creates or modifies host Incus resources.
 
+### Storage pool and network
+
+`./vm` consumes Incus storage pools and networks but never creates or
+modifies them; they are host resources you set up once.
+
+The defaults (`default` pool, `incusbr0` network) are what a fresh daemon
+gets when you run `incus admin init` (including `incus admin init --minimal`,
+which creates a `dir` pool named `default` and a NAT bridge named `incusbr0`).
+Check that they exist:
+
+```sh
+incus storage list
+incus network list
+```
+
+If they are missing, create them explicitly:
+
+```sh
+incus storage create default dir
+incus network create incusbr0 ipv4.address=auto ipv4.nat=true ipv6.address=none
+```
+
+To keep regression-test VMs away from your normal Incus resources, the smoke
+suite (`tests/smoke_incus.py`) can use dedicated ones, also created once
+outside the runner:
+
+```sh
+incus storage create omp-smoke-pool dir
+incus network create omp-smoke-br ipv4.address=auto ipv4.nat=true ipv6.address=none
+INCUS_STORAGE_POOL=omp-smoke-pool INCUS_NETWORK=omp-smoke-br \
+  python3 tests/smoke_incus.py
+```
+
+Both the launcher and the smoke suite fail fast with a clear error if the
+selected pool or network does not exist.
+
 ## Usage
 
 ### Start the VM
