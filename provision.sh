@@ -169,6 +169,33 @@ TMUX_NIX_GUARD='set-environment -g -u __ETC_PROFILE_NIX_SOURCED'
 TMUX_CONF_PATH=/home/dev/.tmux.conf
 touch "$TMUX_CONF_PATH"
 grep -qxF "$TMUX_NIX_GUARD" "$TMUX_CONF_PATH" || echo "$TMUX_NIX_GUARD" >> "$TMUX_CONF_PATH"
+# Pane shells keep the DISPLAY of the attach that created them: after
+# `./vm ssh -X` re-attaches, old panes still see no (or stale) DISPLAY and
+# X11 apps fail with "Missing X server or $DISPLAY". Every tmux attach
+# refreshes the *session* environment from the attached client
+# (update-environment lists DISPLAY, and a client without DISPLAY clears
+# it), so resync panes from the session environment at startup and before
+# each prompt.
+TMUX_X11_SYNC='# Resync DISPLAY from the most recent tmux attach (X11 forwarding).
+# This also overwrites a DISPLAY set by hand inside a pane.
+_sync_tmux_display() {
+  local tmux_display
+  tmux_display=$(tmux show-environment DISPLAY 2>/dev/null) || tmux_display=
+  case $tmux_display in
+    DISPLAY=*)
+      [[ $DISPLAY != "${tmux_display#DISPLAY=}" ]] && export "$tmux_display"
+      ;;
+    *)
+      unset DISPLAY
+      ;;
+  esac
+}
+if [[ -n "$TMUX" ]]; then
+  _sync_tmux_display
+  PROMPT_COMMAND="_sync_tmux_display${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+fi'
+grep -qF '_sync_tmux_display' "$BASHRC_PATH" || printf '%s\n' "$TMUX_X11_SYNC" >> "$BASHRC_PATH"
+chown dev:dev "$BASHRC_PATH"
 chown dev:dev "$TMUX_CONF_PATH"
 
 # ------------------------------------------------------- 7. bun / omp / skills
@@ -316,6 +343,10 @@ KbdInteractiveAuthentication no
 PermitRootLogin no
 X11Forwarding yes
 X11UseLocalhost yes
+# Let ./vm ssh -X pin the cookie store to a fixed path via SetEnv; with the
+# default, sshd merges session cookies into ~/.Xauthority and removes them
+# at logout, breaking X11 in other live forwarded sessions (openssh #11376).
+AcceptEnv XAUTHORITY
 DROPIN
 chmod 0644 "$SSHD_DROPIN"
 mkdir -p /run/sshd

@@ -760,6 +760,13 @@ class App:
             argv.append("-X")
         elif forward == "Y":
             argv.append("-Y")
+        if forward is not None:
+            # Pin the guest Xauthority to a fixed path (shared by every
+            # session). Without XAUTHORITY, sshd merges each session's X11
+            # cookie into ~/.Xauthority and removes it on logout, which
+            # corrupts the cookie of other live forwarded sessions
+            # (openssh bug #11376).
+            argv += ["-o", f"SetEnv=XAUTHORITY={GUEST_HOME}/.x11-cookie"]
         if tty and command is None:
             argv.append("-t")
         argv.append(f"{GUEST_USER}@localhost")

@@ -242,6 +242,15 @@ See [here](https://github.com/mattpocock/skills) on the usage of the preinstalle
 - Use the Nix flake approach for project dependencies that should be reproducible.
 - Use `apt-get` for ad-hoc tools or debugging inside the VM.
 - Use `./vm ssh -X` only when X11 forwarding is required.
+
+For `ssh -X`/`-Y` to work, the **host** shell that runs `./vm` must itself
+have a working X11 setup: `$DISPLAY` set and `xauth` installed. OpenSSH only
+requests forwarding when `$DISPLAY` is present in the client environment, so
+a plain Wayland session without XWayland (`$DISPLAY` unset) silently forwards
+nothing and X11 apps in the VM fail with `Missing X server or $DISPLAY`.
+On Hyprland/wlroots, launch `./vm` from an XWayland terminal or export
+`DISPLAY` first. Panes of an already-running tmux session pick up the
+display of the most recent attach automatically.
 - Your host `~/.omp` is shared into the VM at `/home/dev/.omp`, so OMP
   configuration and skills persist across VM recreation.
 - Because only the development identity is mapped into the shares, running
